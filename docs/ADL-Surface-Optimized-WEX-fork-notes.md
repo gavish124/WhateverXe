@@ -21,7 +21,7 @@ Preflight passes, Metal 2, 1536 MB VRAM.
 Other machines, other macOS versions, whether the two eDP commits are still needed on 0.8.2 (plain 0.8.2 plus only the CTL2 change was not tried).
 
 > [!CAUTION]  
-> At the moment, 120 Hz is not working as intended. By default, macOS sets the display's refresh rate to 60 Hz, and switching to 120 Hz while booted will work fine. But, the display will fail to properly initialize in the 120 Hz mode. If you want to use 120 Hz, you will need to set your refresh rate to 60 Hz everytime you boot, and then change the refresh rate to 120 Hz once fully booted. If you have forgotten to change the refresh rate back to 60 Hz, you will need to boot without acceleration using the `-wex-no-accel` boot-arg (120 Hz display initialization seems to work fine in the framebuffer patched non-accelerated state).
+> At the moment, 120 Hz is not working as intended. By default, macOS sets the display's refresh rate to 60 Hz, and switching to 120 Hz while booted will work fine. But, the display will fail to properly initialize in the 120 Hz mode. If you want to use 120 Hz, you will need to set your refresh rate to 60 Hz everytime you boot, and then change the refresh rate to 120 Hz once fully booted. If you have forgotten to change the refresh rate back to 60 Hz, you will need to boot without acceleration using the `-wex-noaccel` boot-arg (120 Hz display initialization seems to work fine in the framebuffer patched non-accelerated state).
 
 ## Enable and customize the behavior of the backlight smoother to improve your experience
 
