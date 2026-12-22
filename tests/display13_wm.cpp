@@ -90,6 +90,44 @@ struct LatchIO : DisplayIO {
     }
 };
 int main() {
+    {
+        assert(cursorSettled(0x10000023,0x3c40000,0x3c40000) && !cursorSettled(0x10000023,0x3c40000,0x3c00000));
+        assert(!cursorSettled(0x10000027,0x3c00000,0) && cursorSettled(0x10000000,0x3c40000,0) && cursorSettled(UINT32_MAX,1,2));
+        CursorRefusal big;assert(big.visible(true) && !big.visible(false) && !big.accept());
+        // A refused image hides the pointer until one fits, then the last wish counts.
+        big.refuse(true);big.refuse(false);assert(!big.visible(true) && big.accept() && big.visible(true));
+        big.refuse(true);assert(!big.visible(false) && !big.accept() && big.visible(true));
+        big.refuse(false);assert(!big.accept());big.refuse(true);assert(big.accept() && !big.accept());
+        CursorHold h;assert(!h.active() && !h.defers(2,0));
+        h.untilNs=CursorHold::Active;assert(h.active() && h.defers(2,5) && !h.defers(0,5) && !h.defers(1,5) && !h.defers(3,5));
+        h.untilNs=1000+CursorHold::GraceNs;assert(!h.active() && h.defers(2,1000) && !h.defers(2,h.untilNs));
+        // Surface Pro 9 at 120 Hz: 715.2 MHz, htotal 2980 -> 4.17 us per line.
+        const auto evade=[](uint32_t line,uint32_t us) {return vblankEvadeUs(line,1920,2980,715200000,us);};
+        assert(!evade(0,400) && !evade(1000,400) && !evade(1920,400) && !evade(1990,400));
+        assert(evade(1900,400)==84+9 && evade(1919,400)==5+9 && !evade(1900,50));
+        for(uint32_t line=0;line<2000;++line)assert(evade(line,400)<=409);
+        assert(!vblankEvadeUs(1900,0,2980,715200000,400) && !vblankEvadeUs(1900,1920,0,715200000,400));
+        assert(!vblankEvadeUs(1900,1920,2980,0,400) && !vblankEvadeUs(1900,1920,2980,715200000,5000));
+    }
+    {
+        // Cursor size change, as recorded on a Surface Pro 9: buffer 1 selected and programmed,
+        // the queued packet still names buffer 0.
+        const uint32_t base=0x3c00000,first=base,second=base+0x40000,primary=0x4b300000;
+        const auto native=directCursorSurface(base,0,1,first,second,second);assert(native.valid && native.applied);
+        TriggerPacket q[] {{0x7019C,primary,0x13},{0x70084,first,0x13},{0x71084,first,0x13}};
+        assert(rearmCursor(q,3,0,native,first,second,second)==1);
+        assert(q[0].value==primary && q[1].value==second && q[1].dirty==0x13 && q[2].value==first);
+        const auto s=triggerSurfaces(q,3,primary,first,0);assert(s.valid && s.cursor==second && s.primary==primary);
+        assert(!rearmCursor(q,3,0,native,first,second,second)); // already right
+        // The new image is chosen but not programmed yet: keep the one on screen.
+        const auto early=directCursorSurface(base,0,1,first,second,first);assert(early.valid && !early.applied);
+        TriggerPacket e[] {{0x70084,first,0x13}};assert(!rearmCursor(e,1,0,early,first,second,first) && e[0].value==first);
+        // Foreign or unreadable addresses, other pipes and unproven buffers stay untouched.
+        TriggerPacket f[] {{0x70084,0x5000000,0x13},{0x70084,first,0x13}};
+        assert(!rearmCursor(f,1,0,native,first,second,second) && !rearmCursor(f,2,0,native,first,second,UINT32_MAX));
+        assert(!rearmCursor(f,2,1,native,first,second,second) && !rearmCursor(f,2,0,DirectCursorSurface{},first,second,second));
+        assert(!rearmCursor(nullptr,1,0,native,first,second,second) && !rearmCursor(f,65,0,native,first,second,second));
+    }
     assert(arbitrationControl(0x84001000)==0x94001000);
     assert(arbitrationControl(0x82001000)==0x92001000);
     assert(arbitrationControl(0x94001000)==0x94001000);
@@ -312,13 +350,16 @@ int main() {
     LatchIO invalidLive(p);invalidLive.oldSurface=true;invalidLive.regs[0x701AC]=UINT32_MAX;
     assert(latch(invalidLive,invalidLive.snapshot(p)).status==Status::Readback);
     auto clockPlan=committed.snapshot(p);
-    assert(clockFits(clockPlan,1305600000) && clockFits(clockPlan,297000000));
-    assert(!clockFits(clockPlan,296999999));
+    assert(clockFits(clockPlan,1305600000) && clockFits(clockPlan,148500000));
+    assert(!clockFits(clockPlan,148499999));
     auto fasterCursor=cursor;fasterCursor.pixelHz=200000000;
     auto cursorClockPlan=committed.snapshot(p,&fasterCursor);
-    assert(clockFits(cursorClockPlan,400000000) && !clockFits(cursorClockPlan,399999999));
+    assert(clockFits(cursorClockPlan,200000000) && !clockFits(cursorClockPlan,199999999));
     clockPlan.pipePixelHz=200000000;clockPlan.pipeLineTime=pipeLineTime(p.htotal,clockPlan.pipePixelHz);
-    assert(!clockFits(clockPlan,384000000));
+    assert(clockFits(clockPlan,384000000) && !clockFits(clockPlan,199999999));
+    // Surface Pro 9 panel, 2880x1920 at 120 Hz: 715.2 MHz with CDCLK at its 652.8 MHz maximum.
+    clockPlan.pipePixelHz=715200000;clockPlan.pipeLineTime=pipeLineTime(p.htotal,clockPlan.pipePixelHz);
+    assert(clockFits(clockPlan,1305600000) && !clockFits(clockPlan,652800000));
     LatchIO afterCrawl(p);afterCrawl.clock=1305600000;
     assert(latch(afterCrawl,afterCrawl.snapshot(p)).status==Status::Complete && afterCrawl.writes.empty());
     LatchIO sameFrame(p);sameFrame.frozen=true;

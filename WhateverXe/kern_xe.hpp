@@ -51,7 +51,7 @@ namespace EDPTrainingRate { struct WriteOutcome; }
 
 class XE {
 public:
-    IORegistryEntry *igpu {};
+    static void display13SmootherInit(IORegistryEntry *gpu);
 	void init();
     void captureFirmware(IOPCIDevice *,const XELP::Profile &);
     void selectProfile(const XELP::Profile &profile);
@@ -99,6 +99,10 @@ private:
  bool display13PortReady(unsigned ddi,bool boot=false) const;
  bool display13HPDAllowed(void *controller,unsigned ddi) const;
  static void wrapDisplay13Hotplug(void *controller,unsigned ddi,unsigned mode);
+ static void wrapDisplay13HotplugEvent(void *controller,unsigned ddi,unsigned mode);
+ static void display13HotplugRetry(OSObject *,IOTimerEventSource *);
+ static void display13HotplugStop();
+ static bool display13SinkUnanswered(unsigned ddi);
  static void wrapDisplay13ShortPulse(void *controller,unsigned ddi,unsigned mode);
 	// Do not inline either helper into the small kext-load dispatcher.
 	__attribute__((noinline)) bool processAlderLakeNLoadOnly(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
@@ -256,12 +260,11 @@ private:
  static bool display13LeaseStop(void *controller,void *port);
  static bool display13TrainingPath(void *path,uint32_t &ddi,uint32_t &pipe);
  static uint32_t wrapDisplay13PortTraining(void *port,void *request);
+ static bool display13StopPanelTraining(void *port);
  static bool display13StopTranscoder(void *port);
  static bool display13DeferClock(void *access,uint64_t reg,uint32_t value,uintptr_t caller);
 
  static uint8_t *display13SSTPort(void *port);
- static uint8_t *display13PanelBootPort(void *port);
- static bool display13PanelOnlyClock();
  static bool display13HDMIPort(void *port);
  static uint32_t wrapDisplay13TrainingPattern(void *path,uint32_t pattern);
  static uint32_t wrapDisplay13SignalLevels(void *port,uint32_t swing,uint32_t emphasis,void *overrideConfig);
@@ -509,6 +512,14 @@ private:
     static void display13WMArmUpdate(IOService *framebuffer);
 	static Display13WM::Latch adlnVerifyWMLatch(IOService *framebuffer,uint64_t nativeHz,uint64_t targetHz);
 	mach_vm_address_t orgDisplay13WMArmUpdate {};
+	mach_vm_address_t orgDisplay13CursorImage {},orgDisplay13CursorState {},orgDisplay13SetCursorImage {};
+	static void display13CursorEvade(IOService *framebuffer,uint32_t marginUs);
+	static void display13CursorSettle(IOService *framebuffer);
+	static bool display13CursorHold(IOService *framebuffer,uint64_t untilNs);
+	static uint32_t wrapDisplay13CursorImage(IOService *controller,IOService *framebuffer,void *info);
+	static uint32_t wrapDisplay13SetCursorImage(IOService *framebuffer,void *image);
+	static uint32_t wrapDisplay13CursorState(IOService *controller,IOService *framebuffer,int32_t x,int32_t y,bool visible,bool resized);
+	bool processDisplay13CursorUpdate(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size);
 	static void wrapAlderLakeNPrimaryDBUF(OSObject *plane,uint32_t start,uint32_t end,bool wait);
 	mach_vm_address_t orgAlderLakeNPrimaryDBUF {};
 	static void wrapAlderLakeNPlanarDBUFWrite(void *access,uint64_t reg,uint32_t value);
@@ -594,6 +605,12 @@ private:
  static void display13PanelTiming(void *controller,bool apply);
  static bool display13PanelAUX(void *controller,uint32_t brightness,unsigned action);
  static uint32_t display13PanelBrightness(void *controller,uint32_t brightness);
+ static uint32_t display13SmoothBrightness(void *controller,uint32_t brightness);
+ static bool display13BacklightTarget(void *controller,uint32_t brightness,uint32_t &raw);
+ static bool display13BacklightLevel(void *controller,uint32_t &raw);
+ static bool display13BacklightWrite(void *controller,uint32_t raw);
+ static void display13SmootherStep(void *,void *);
+ static void display13SmoothFinish(void *controller);
  static void display13PanelPWMEnable(void *access);
  static void display13PanelPWMPeriod(void *access);
  static uint32_t wrapDisplay13PanelPower(void *controller,uint32_t state);

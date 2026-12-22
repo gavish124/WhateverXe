@@ -82,6 +82,7 @@ struct XE {
  static bool display13PanelCapture(void*);static void display13PanelTiming(void*,bool);
  static uint32_t display13PanelBrightness(void*,uint32_t);static void display13PanelPWMEnable(void*);
  static uint32_t wrapDisplay13PanelPower(void*,uint32_t);
+ static void display13SmoothFinish(void*) {}
  static void display13PanelPWMPeriod(void*);
 };XE *XE::callbackXE;
 bool auxAccess(void *p) {

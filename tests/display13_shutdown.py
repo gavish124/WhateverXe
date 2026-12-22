@@ -26,7 +26,7 @@ std::vector<unsigned> events;unsigned modeCalls=0,nativeCalls=0;uint32_t nativeR
 #define FunctionCast(fn,p) reinterpret_cast<decltype(&fn)>(p)
 struct XE{bool display13FBTCHooksReady=true;uintptr_t orgDisplay13Shutdown;
  uintptr_t adlnWorkLoopInGate=(uintptr_t)inGate,adlnWorkLoopTryClose=(uintptr_t)tryGate,adlnWorkLoopOpen=(uintptr_t)openGate;
- static void finishDisplay13TCShutdown(void*);static uint32_t wrapDisplay13Shutdown(void*,void*);
+ static void finishDisplay13TCShutdown(void*);static uint32_t wrapDisplay13Shutdown(void*,void*);static void display13HotplugStop() {}
  static uint32_t wrapDisplay13TCMode(Port*p,uint32_t mode){auto &c=display13FBPower;assert(!c.lock->held && c.workLoop->held && mode==0 && p->refs==2 && !c.bridge.state.suspended);++modeCalls;events.push_back(3);if(!modeResult)c.tcObject[p->id]=nullptr;return modeResult;}
 };XE*callbackXE;
 FUNCTIONS

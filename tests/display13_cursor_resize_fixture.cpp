@@ -47,7 +47,7 @@ struct Pipe {IOService *memoryFramebuffer{};uint64_t watermarkClockHz{};Display1
  struct {TGLFBBinding::Result binding;}powerPath;
  Display13WM::Latch wmLatch;bool destroyingPath{};
  bool wmProgramming{},wmCommitting{},wm0Only[2]{};unsigned wmPending{};
- uint32_t wmSurface[2]{};Display13WM::Program wmProgram[2];
+ uint32_t wmSurface[2]{};Display13WM::Program wmProgram[2];Display13WM::CursorHold cursorHold;
 };
 struct Power {
  Display13Transcoder::Bindings transcoders;uint64_t wmGeometryScratch[64]{};
@@ -109,11 +109,12 @@ bool dsiModeTarget(IOService*){return false;}
 bool dsiPendingTarget(IOService*){return false;}
 struct {OSObject *pipe;}dsiPendingBacking;
 bool adlnObserveScanoutPixels(unsigned,uint64_t*){return false;}
+static uint32_t queuedPackets=2;
 void native(IOService* fb){
  auto &c=display13FBPower;
  assert(!locks);
  auto path=Display13FBMemory::singlePath<void*>(fb);
- assert(Display13FBMemory::field<uint32_t>(path,0x35f0)==2);
+ assert(Display13FBMemory::field<uint32_t>(path,0x35f0)==queuedPackets);
  put(path,0x35f0,0U);
  if(mode==3)c.map->mmio[0x700AC/4]=0;
  if(mode==4)c.map->mmio[0x70140/4]^=1U;
@@ -219,7 +220,14 @@ static void concurrentLatch(){
   XE::adlnWMEnable((OSObject*)plane,false,true);
   assert(!c.watermarkFaulted&&c.pipe[0].wmPending==3);
   if(mode==5)assert(preparePrimary(io,s,40,2047,0)==Status::Complete);
-  XE::display13WMArmUpdate((IOService*)fb);
+  if(!mode) {
+   // During an image change the flush runs, but nothing waits for a frame and nothing is retired.
+   c.pipe[0].wmPending=2;c.pipe[0].cursorHold.untilNs=Display13WM::CursorHold::Active;const auto before=elapsed;
+   XE::display13WMArmUpdate((IOService*)fb);
+   assert(elapsed==before && c.pipe[0].wmPending==2 && !c.pipe[0].wmCommitting && !c.watermarkFaulted && s.pipe[0].unretired==3);
+   c.pipe[0].wmPending=3;c.pipe[0].cursorHold.untilNs=0;queuedPackets=0; // the held flush emptied the queue
+  }
+  XE::display13WMArmUpdate((IOService*)fb);queuedPackets=2;
   auto &a=c.pipe[0];auto &l=a.wmLatch;
   assert(!guard && !locks && !s.faulted && !a.wmProgramming && !a.wmCommitting);
   assert(s.powered==15 && s.owned==12 && s.pipe[1].pendingRaw==0xfff0828 && s.pipe[1].unretired==(mode?4:12));

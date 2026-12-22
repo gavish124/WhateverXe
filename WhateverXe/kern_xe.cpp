@@ -17,6 +17,10 @@
 #include "kern_dsi_native_backing.hpp"
 #include "kern_dsi_native_mode.hpp"
 #include "kern_xe.hpp"
+#include "kern_host_rps_governor.hpp"
+#include "kern_backlight_smoother.hpp"
+#include "kern_display13_hpd_retry.hpp"
+#include "kern_display13_panel_training.hpp"
 #include "kern_framebuffer_donor.hpp"
 #include "kern_xelp_os.hpp"
 #include "kern_xelp_call_target.hpp"
@@ -657,8 +661,20 @@ uint32_t tglHostPMNotify(void *controller,uint32_t priority,uint32_t event,uint6
    auto base=*reinterpret_cast<volatile uint8_t **>(access+0x50);
    if(base) {
     const uint32_t caps=*reinterpret_cast<volatile uint32_t *>(base+0x145998);
-    const uint32_t encoded=tglHostRPSEncode(*reinterpret_cast<uint32_t *>(c+0xec8),
-      *reinterpret_cast<uint32_t *>(c+0xecc),caps);
+    uint32_t requested=*reinterpret_cast<uint32_t *>(c+0xec8);
+    uint32_t boost=*reinterpret_cast<uint32_t *>(c+0xecc);
+    // #176: Apple's fields stay at RP0 without GuC. Choose from RC6-derived
+    // busyness unless -wex-hostrps-max restores the previous RP0 answer.
+    static int maxMode=-1;
+    if(maxMode<0)maxMode=checkKernelArgument("-wex-hostrps-max") ? 1:0;
+    const uint32_t lo=(caps>>16)&255,hi=caps&255;
+    if(!maxMode && lo && lo<=hi && hi<=85) {
+     static XeHostRPSGovernor::State governor;
+     uint64_t t,now=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&now);
+     const uint32_t rc6=*reinterpret_cast<volatile uint32_t *>(base+0x138108);
+     requested=boost=XeHostRPSGovernor::decide(governor,now,rc6,lo,hi);
+    }
+    const uint32_t encoded=tglHostRPSEncode(requested,boost,caps);
     if(encoded) {
      *frequency=encoded;
      __atomic_store_n(&tglHostRPSCap,caps,__ATOMIC_RELAXED);
@@ -4841,6 +4857,8 @@ struct Display13FBPipeContext {
     Display13WM::Program wmProgram[2];
     Display13WM::Latch wmLatch;
     uint32_t wmPending {},wmSurface[2] {};
+    Display13WM::CursorHold cursorHold;
+    Display13WM::CursorRefusal cursorRefusal;
     bool wm0Only[2] {};
     // Zero until a real surface/WM retirement at the current display clock.
     uint64_t watermarkClockHz {};
@@ -5901,6 +5919,7 @@ bool XE::processDisplay13Framebuffer(KernelPatcher &patcher,size_t index,mach_vm
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBWatermarkLayoutReady",display13FBWatermarkLayoutReady);
 	display13FBWatermarkHooksReady=processDisplay13FramebufferWMBackend(patcher,index,address,size);
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBWatermarkHooksReady",display13FBWatermarkHooksReady);
+	IORegistryEntry::getRegistryRoot()->setProperty("N97FBCursorUpdateReady",processDisplay13CursorUpdate(patcher,index,address,size));
 
 	display13FBIRQReady=processDisplay13FramebufferIRQ(patcher,index,address,size);
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBIRQHooksReady",display13FBIRQReady);
@@ -7074,7 +7093,7 @@ bool XE::processDisplay13FramebufferTopology(KernelPatcher &patcher,size_t index
 	KernelPatcher::RouteRequest routes[] {
 		{os,wrapAlderLakeNGetOSInformation,orgAlderLakeNGetOSInformation},
 		{state,wrapAlderLakeNPortState,orgAlderLakeNPortState},
-		{hotplug,wrapDisplay13Hotplug,orgDisplay13Hotplug},
+		{hotplug,wrapDisplay13HotplugEvent,orgDisplay13Hotplug},
 		{shortPulse,wrapDisplay13ShortPulse,orgDisplay13ShortPulse}
 	};
 	const bool ready=patcher.routeMultipleShort(index,routes,arrsize(routes),address,size);
@@ -7137,6 +7156,56 @@ void XE::wrapDisplay13Hotplug(void *controller,unsigned ddi,unsigned mode) {
     if(s->display13HPDAllowed(controller,ddi))
         FunctionCast(wrapDisplay13Hotplug,s->orgDisplay13Hotplug)(controller,ddi,mode);
 }
+
+// The native handler and this timer share the framebuffer workloop, so a retry never overlaps
+// a hot-plug event or a modeset. A retry is the native handler again, with HPD still high.
+namespace {
+Display13HPDRetry::State hpdRetry;
+IOTimerEventSource *hpdRetryTimer;
+bool hpdRetryStopped;
+}
+bool XE::display13SinkUnanswered(unsigned ddi) {
+    auto s=callbackXE;
+    if(ddi>=Display13FBTopology::Ports || !s->tglPortByDDI)return false;
+    auto port=reinterpret_cast<OSObject *(*)(uint32_t)>(s->tglPortByDDI)(ddi);
+    return port && port->getMetaClass()->getClassSize()>=0x580 &&
+        Display13HPDRetry::State::unanswered(s->adlnOutputWiring.typeC&(1U<<ddi),
+            Display13FBMemory::field<uint32_t>(port,0x550),Display13FBMemory::field<uint32_t>(port,0x554));
+}
+void XE::display13HotplugRetry(OSObject *,IOTimerEventSource *) {
+    auto s=callbackXE;auto &c=display13FBPower;
+    if(__atomic_load_n(&hpdRetryStopped,__ATOMIC_ACQUIRE) || !c.lock) {hpdRetry.clear();return;}
+    IOLockLock(c.lock);
+    const bool usable=c.bridge.begun && !c.bridge.state.suspended && !c.bridge.state.faulted;auto controller=c.controller;
+    IOLockUnlock(c.lock);
+    if(!usable) {hpdRetry.clear();return;}
+    for(unsigned ddi=0;ddi<Display13HPDRetry::Ports;++ddi) {
+        bool reset;
+        if(!hpdRetry.take(ddi,s->display13HPDAllowed(controller,ddi) && display13SinkUnanswered(ddi),reset))continue;
+        if(reset) {
+            auto port=reinterpret_cast<OSObject *(*)(uint32_t)>(s->tglPortByDDI)(ddi);
+            port->retain();wrapDisplay13TCMode(port,0);port->release();
+        }
+        wrapDisplay13Hotplug(controller,ddi,hpdRetry.mode[ddi]);
+        hpdRetry.result(ddi,display13SinkUnanswered(ddi));
+    }
+    if(hpdRetry.pending())hpdRetryTimer->setTimeoutMS(Display13HPDRetry::DelayMs);
+}
+void XE::wrapDisplay13HotplugEvent(void *controller,unsigned ddi,unsigned mode) {
+    wrapDisplay13Hotplug(controller,ddi,mode);
+    auto s=callbackXE;auto loop=display13FBPower.workLoop;
+    if(!hpdRetry.edge(ddi,mode,s->display13HPDAllowed(controller,ddi) && display13SinkUnanswered(ddi)))return;
+    // Only from the workloop that delivers the native event.
+    const bool gated=loop && s->adlnWorkLoopInGate && Display13FBMemory::field<IOWorkLoop *>(controller,0xE00)==loop &&
+        reinterpret_cast<bool (*)(const IOWorkLoop *)>(s->adlnWorkLoopInGate)(loop);
+    if(gated && !hpdRetryTimer) {
+        hpdRetryTimer=IOTimerEventSource::timerEventSource(IORegistryEntry::getRegistryRoot(),display13HotplugRetry);
+        if(hpdRetryTimer && loop->addEventSource(hpdRetryTimer)!=kIOReturnSuccess)OSSafeReleaseNULL(hpdRetryTimer);
+    }
+    if(gated && hpdRetryTimer)hpdRetryTimer->setTimeoutMS(Display13HPDRetry::DelayMs);
+    else hpdRetry.clear();
+}
+void XE::display13HotplugStop() {__atomic_store_n(&hpdRetryStopped,true,__ATOMIC_RELEASE);}
 
 void XE::wrapDisplay13ShortPulse(void *controller,unsigned ddi,unsigned mode) {
     auto s=callbackXE;
@@ -8332,6 +8401,25 @@ bool XE::display13BootPanelDSCOff(void *port,unsigned ddi) {
  return complete;
 }
 
+// Bring the built-in panel's port back to the state before training.
+bool XE::display13StopPanelTraining(void *port) {
+ auto s=callbackXE;auto &c=display13FBPower;
+ auto path=s->orgTGLPathLookup ? reinterpret_cast<OSObject *(*)(void *)>(s->orgTGLPathLookup)(port) : nullptr;
+ if(!c.lock || !path || path->getMetaClass()->getClassSize()<0x3730 ||
+    Display13FBMemory::field<void *>(path,0x3648)!=port)return false;
+ const auto pipe=Display13FBMemory::field<uint32_t>(path,0x3640);
+ IOLockLock(c.lock);auto p=display13SSTPort(port);bool ok=false;
+ if(p && pipe<3) {
+  const auto ddi=Display13FBMemory::field<uint32_t>(p,0x120);Display13FBPowerIO power{c.map};
+  if(c.bridge.outputHeld(power,ddi,pipe)) {
+   Display13FBSSTIO io{c.map};
+   ok=Display13PanelTraining::stop([&](uint32_t r){return io.read(r);},[&](uint32_t r,uint32_t v){io.write(r,v);},
+    [](unsigned us){IODelay(us);},ddi,pipe);
+  }
+ }
+ IOLockUnlock(c.lock);return ok;
+}
+
 uint32_t XE::wrapDisplay13PortTraining(void *port,void *request) {
  auto s=callbackXE;auto &c=display13FBPower;
  if(!s->display13FramingReady || display13HDMIPort(port))
@@ -8344,7 +8432,25 @@ uint32_t XE::wrapDisplay13PortTraining(void *port,void *request) {
  if(valid)p[0x11A]&=p[0x10];
  IOLockUnlock(c.lock);
  if(!valid || (needsDSCOff && !display13BootPanelDSCOff(port,ddi)))return kIOReturnNotReady;
- return FunctionCast(wrapDisplay13PortTraining,s->orgDisplay13PortTraining)(port,request);
+ const auto native=FunctionCast(wrapDisplay13PortTraining,s->orgDisplay13PortTraining);
+ if(request || ddi>1 || !(s->adlnOutputWiring.panel&(1U<<ddi)))return native(port,request);
+ // 0x11E keeps the donor from taking the display offline. Only the last attempt may do that.
+ // 0xFB is "sink supports pattern 4", 0x12 is "sink supports pattern 3".
+ const auto quiet=p[0x11E],tps4=p[0xFB];
+ uint32_t result=kIOReturnNotReady;
+ for(unsigned attempt=0;attempt<Display13PanelTraining::Attempts;++attempt) {
+  if(attempt) {
+   IOSleep(Display13PanelTraining::pauseMs(attempt));
+   // Without a clean stop, train once more and let the donor report the result.
+   if(!display13StopPanelTraining(port))attempt=Display13PanelTraining::Attempts-1;
+  }
+  p[0x11E]=attempt+1<Display13PanelTraining::Attempts ? 1 : quiet;
+  if(Display13PanelTraining::pattern3(attempt,tps4,p[0x12]))p[0xFB]=0;
+  result=native(port,nullptr);
+  p[0x11E]=quiet;p[0xFB]=tps4;
+  if(!result)break;
+ }
+ return result;
 }
 // Deferred native clock writes are per pipe and protected by the display
 // owner lock. The native port disable finishes them before PLL/DDI teardown.
@@ -8460,25 +8566,6 @@ uint8_t *XE::display13SSTPort(void *port) {
     // TC modes still require their actual negotiated owner (3/4).
     (config[0]>=3 ? Display13FBMemory::field<uint32_t>(p,0x550)!=((s->adlnOutputWiring.typeC&(1U<<config[0]))?3U:4U) :
                    Display13FBMemory::field<uint32_t>(p,0x550)>1U) ||
-    Display13FBMemory::field<void *>(p,0x578)!=c.access)return nullptr;
- return p;
-}
-
-// At the firmware handoff a Combo eDP port still has native mode 0: Apple's setPortMode has not run yet, and
-// display13SSTPort requires exactly 1 (the AUX gate already accepts 0 or 1 on Combo ports). Admit that one case for the
-// handoff only: the same terms, on the DDI the VBT names as the panel. Every other caller keeps the exact check, and
-// Raptor Lake-U stays on the boot framebuffer until its display clock is implemented.
-uint8_t *XE::display13PanelBootPort(void *port) {
- auto s=callbackXE;auto &c=display13FBPower;auto object=static_cast<OSObject *>(port);
- if(!s->display13FramebufferRequested || s->xeProfile.display!=XELP::Display::XeLPD || XELP::raptorLakeUDevice(s->xeProfile.identity) ||
-    !s->display13FBSSTHooksReady ||
-    !object || object->getMetaClass()->getClassSize()<0x624 || !c.controller ||
-    c.controller!=s->adlnTopologyController || !adlnWriterMappingBound() ||
-    c.clockFaulted || c.memoryFaulted || c.panelFaulted || c.clockStopped || !s->adlnOutputWiring.described())return nullptr;
- auto p=static_cast<uint8_t *>(port);auto config=Display13FBMemory::field<uint32_t *>(p,0x548);
- if(!config || !Display13FBTopology::selected(s->adlnPlatform,config,s->adlnOutputWiring) ||
-    config[0]>=2 || !(s->adlnOutputWiring.panel&(1U<<config[0])) || p[0x117] ||
-    Display13FBMemory::field<uint32_t>(p,0x120)!=config[0] || Display13FBMemory::field<uint32_t>(p,0x550)!=0 ||
     Display13FBMemory::field<void *>(p,0x578)!=c.access)return nullptr;
  return p;
 }
@@ -9554,10 +9641,7 @@ void XE::wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop)
                 const auto ddi=c.bridge.bootPort;
                 const bool dp=ddi<7 && (callbackXE->adlnOutputWiring.links()&(1U<<ddi));
                 bool linked=!dp;
-                const bool sst=dp && display13SSTPort(port);
-                const bool panelBoot=dp && !sst && display13PanelBootPort(port);
-                if(panelBoot)SYSLOG("igfx","Display13 eDP boot port on DDI %u admitted with native mode 0",ddi);
-                if(sst || panelBoot) {
+                if(dp && display13SSTPort(port)) {
                     Display13FBBootIO io{c.map};auto &boot=c.displayScratch;AlderLakeN::readDisplay(io,true,boot);
                     if(ddi>=3) {
                         const auto source=Display13TC::Boot::source(io,true,ddi,true,c.bootAlt);
@@ -10295,21 +10379,8 @@ void XE::wrapAlderLakeNClockInit(IOService *controller) {
 	*reinterpret_cast<uint64_t *>(c+0xEA0)=r.nativeMaxHz();
 }
 uint64_t XE::wrapAlderLakeNClockProbe(IOService *controller) {return adlnClockReadout(controller).nativeHz();}
-// The dual path needs the controller gate, and another thread holds it at the panel's cold modeset: the change is refused,
-// clockFaulted latches, every SST hook answers NotReady and the panel stays off. Until a second framebuffer exists the
-// single-output path below, pipe A's FB mutex and no gate, is the matching one.
-bool XE::display13PanelOnlyClock() {
-	auto &c=display13FBPower;if(!c.lock)return false;
-	IOLockLock(c.lock);
-	const bool only=!XELP::raptorLakeUDevice(callbackXE->xeProfile.identity) &&
-		Display13FBTopology::panelOnlyClock(callbackXE->adlnOutputWiring,c.bridge.bootPort,c.pipe[0].memoryFramebuffer,c.pipe[1].memoryFramebuffer,c.pipe[2].memoryFramebuffer);
-	IOLockUnlock(c.lock);return only;
-}
 void XE::wrapAlderLakeNClockSet(IOService *controller,uint64_t nativeHz) {
-	if(Display13FBTopology::multiOutputWiring(callbackXE->adlnOutputWiring)) {
-		if(!display13PanelOnlyClock()) {adlnSetDualClock(controller,nativeHz);return;}
-		SYSLOG("igfx","Display13 clock: %llu on the single-output path, only the panel has a framebuffer",nativeHz);
-	}
+	if(Display13FBTopology::multiOutputWiring(callbackXE->adlnOutputWiring)) {adlnSetDualClock(controller,nativeHz);return;}
 	auto &c=display13FBPower;if(!c.lock)return;
 	Display13Clock::Change result;result.requestedHz=nativeHz;
 	auto fb=c.pipe[0].memoryFramebuffer;
@@ -11036,9 +11107,10 @@ void XE::display13WMArmUpdate(IOService *fb) {
 	// Native writers use this recursive mutex. Keep their layout stable across
 	// trigger flush and latch sampling, with framebuffer mutex before owner lock.
 	if(mutex)IORecursiveLockLock(mutex);
+	uint64_t nowNs=0;clock_get_uptime(&nowNs);absolutetime_to_nanoseconds(nowNs,&nowNs);
 	if(c.lock && pipe<3) {
 		IOLockLock(c.lock);
-		owner=mutex &&
+		owner=mutex && !c.pipe[pipe].cursorHold.defers(c.pipe[pipe].wmPending,nowNs) &&
 			c.pipe[pipe].wmPending && !c.pipe[pipe].wmCommitting && !c.watermarkFaulted && !c.bridge.state.faulted &&
 			!c.memoryFaulted && !c.clockFaulted && c.engineEnabled && c.map && c.access && Display13DBUF::stableForWatermarks(c.dbuf,pipe);
 		if(owner)c.pipe[pipe].wmCommitting=true;
@@ -11076,6 +11148,8 @@ void XE::display13WMArmUpdate(IOService *fb) {
 				}
 				directCursor[12]=Display13FBMemory::field<uint8_t>(fb,0x4270);
 				directCursor[13]=Display13FBMemory::field<uint32_t>(path,0x170);
+				Display13WM::rearmCursor(reinterpret_cast<Display13WM::TriggerPacket *>(
+					reinterpret_cast<uint8_t *>(path)+0x32F0),packetCount,pipe,native,first,second,observed);
 				intent=Display13WM::triggerSurfaces(reinterpret_cast<const Display13WM::TriggerPacket *>(
 					reinterpret_cast<uint8_t *>(path)+0x32F0),packetCount,c.pipe[pipe].wmSurface[0],cursorBaseline,pipe);
 			}
@@ -11235,6 +11309,149 @@ void XE::display13WMArmUpdate(IOService *fb) {
 	auto root=IORegistryEntry::getRegistryRoot();char property[48];
 	snprintf(property,sizeof(property),"N97FBPipe%uWMTriggerSurfaces",pipe);root->setProperty(property,trigger,sizeof(trigger));
 	snprintf(property,sizeof(property),"N97FBPipe%uWMLatch",pipe);root->setProperty(property,record,sizeof(record));
+}
+
+// Keep an image, watermark, size, position and address change within one frame.
+void XE::display13CursorEvade(IOService *fb,uint32_t marginUs) {
+	auto &c=display13FBPower;
+	for(unsigned round=0;c.lock && round<2;++round) {
+		uint32_t us=0;
+		IOLockLock(c.lock);
+		const auto pipe=Display13FBMemory::boundPipe(c.pipe,fb);
+		if(pipe<3 && c.engineEnabled && c.map && c.map->getLength()==0x1000000 && c.pipe[pipe].wm[0].status==Display13WM::Status::Complete) {
+			Display13FBDBUFIO io {c.map};const auto &p=c.pipe[pipe].wm[0];
+			if(Display13FBIRQ::powered(io.read(0x45404),pipe))
+				us=Display13WM::vblankEvadeUs(io.read(0x70000+0x1000*pipe)&0x1FFFFF,p.height,p.htotal,p.pixelHz,marginUs);
+		}
+		IOLockUnlock(c.lock);
+		if(!us)return;
+		IODelay(us);
+	}
+}
+
+// Wait, at most two frames, until the queued pointer image is on screen. The other buffer is free then.
+void XE::display13CursorSettle(IOService *fb) {
+	auto &c=display13FBPower;uint64_t startNs=0;
+	for(unsigned round=0;c.lock && round<40;++round) {
+		uint64_t nowNs=0,limitNs=0;bool settled=true;
+		clock_get_uptime(&nowNs);absolutetime_to_nanoseconds(nowNs,&nowNs);
+		if(!round)startNs=nowNs;
+		IOLockLock(c.lock);
+		const auto pipe=Display13FBMemory::boundPipe(c.pipe,fb);
+		if(pipe<3 && c.engineEnabled && c.map && c.map->getLength()==0x1000000 && c.pipe[pipe].wm[0].status==Display13WM::Status::Complete) {
+			Display13FBDBUFIO io {c.map};const auto &p=c.pipe[pipe].wm[0];const auto bank=0x1000*pipe;
+			if(p.pixelHz && Display13FBIRQ::powered(io.read(0x45404),pipe)) {
+				settled=Display13WM::cursorSettled(io.read(0x70080+bank),io.read(0x70084+bank),io.read(0x700AC+bank));
+				// Blanking adds less than a quarter to the visible lines on these modes.
+				limitNs=uint64_t(p.height+p.height/4)*p.htotal*2000000000ULL/p.pixelHz;
+			}
+		}
+		IOLockUnlock(c.lock);
+		if(settled || nowNs-startNs>=limitNs)return;
+		IOSleep(1);
+	}
+}
+
+bool XE::display13CursorHold(IOService *fb,uint64_t untilNs) {
+	auto &c=display13FBPower;if(!c.lock)return false;
+	IOLockLock(c.lock);
+	const auto pipe=Display13FBMemory::boundPipe(c.pipe,fb);
+	bool pending=false;
+	if(pipe<3) {pending=c.pipe[pipe].wmPending==2;c.pipe[pipe].cursorHold.untilNs=untilNs;}
+	IOLockUnlock(c.lock);return pending;
+}
+
+uint32_t XE::wrapDisplay13CursorImage(IOService *controller,IOService *fb,void *info) {
+	auto &c=display13FBPower;bool show=false;
+	if(c.lock) {
+		IOLockLock(c.lock);const auto pipe=Display13FBMemory::boundPipe(c.pipe,fb);
+		if(pipe<3)show=c.pipe[pipe].cursorRefusal.accept();
+		IOLockUnlock(c.lock);
+	}
+	display13CursorSettle(fb);
+	display13CursorHold(fb,Display13WM::CursorHold::Active);
+	const auto result=FunctionCast(wrapDisplay13CursorImage,callbackXE->orgDisplay13CursorImage)(controller,fb,info);
+	uint64_t now=0;clock_get_uptime(&now);absolutetime_to_nanoseconds(now,&now);
+	display13CursorHold(fb,now+Display13WM::CursorHold::GraceNs);
+	// It was hidden for a refused image. macOS may not send a position until the pointer moves.
+	if(show && !result && fb && fb->getMetaClass()->getClassSize()>=0x4B90)
+		wrapDisplay13CursorState(controller,fb,Display13FBMemory::field<int32_t>(fb,0x427C),Display13FBMemory::field<int32_t>(fb,0x4280),true,false);
+	return result;
+}
+
+uint32_t XE::wrapDisplay13SetCursorImage(IOService *fb,void *image) {
+	const auto result=FunctionCast(wrapDisplay13SetCursorImage,callbackXE->orgDisplay13SetCursorImage)(fb,image);
+	auto &c=display13FBPower;
+	if(!result || !c.lock || !fb || fb->getMetaClass()->getClassSize()<0x4B90)return result;
+	const bool shown=Display13FBMemory::field<uint8_t>(fb,0x4270)!=0;
+	IOLockLock(c.lock);const auto pipe=Display13FBMemory::boundPipe(c.pipe,fb);
+	if(pipe<3)c.pipe[pipe].cursorRefusal.refuse(shown);
+	IOLockUnlock(c.lock);
+	auto controller=Display13FBMemory::field<IOService *>(fb,0x1D0);
+	// "false" is not the caller's wish here, so do not pass it through the filter.
+	if(pipe<3 && shown && controller==c.controller) {
+		auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);
+		if(mutex)IORecursiveLockLock(mutex);
+		FunctionCast(wrapDisplay13CursorState,callbackXE->orgDisplay13CursorState)(controller,fb,
+			Display13FBMemory::field<int32_t>(fb,0x427C),Display13FBMemory::field<int32_t>(fb,0x4280),false,false);
+		if(mutex)IORecursiveLockUnlock(mutex);
+	}
+	return result;
+}
+
+uint32_t XE::wrapDisplay13CursorState(IOService *controller,IOService *fb,int32_t x,int32_t y,bool visible,bool resized) {
+	auto &c=display13FBPower;
+	auto mutex=fb && fb->getMetaClass()->getClassSize()>=0x4B90 ? Display13FBMemory::field<IORecursiveLock *>(fb,0x4220) : nullptr;
+	bool nested=false;
+	if(c.lock) {
+		IOLockLock(c.lock);const auto pipe=Display13FBMemory::boundPipe(c.pipe,fb);
+		nested=pipe<3 && c.pipe[pipe].cursorHold.active();
+		if(pipe<3)visible=c.pipe[pipe].cursorRefusal.visible(visible);
+		IOLockUnlock(c.lock);
+	}
+	// A flip on another thread must not flush its queue between the pointer registers.
+	if(mutex)IORecursiveLockLock(mutex);
+	if(nested)display13CursorEvade(fb,600);
+	const auto result=FunctionCast(wrapDisplay13CursorState,callbackXE->orgDisplay13CursorState)(controller,fb,x,y,visible,resized);
+	// The position is written. Now run the proof that the image call held back.
+	if(!nested && display13CursorHold(fb,0))wrapDisplay13WMArmUpdate(fb);
+	if(mutex)IORecursiveLockUnlock(mutex);
+	return result;
+}
+
+bool XE::processDisplay13CursorUpdate(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+	const char *symbols[] {
+		"__ZN31AppleIntelFramebufferController16hwSetCursorImageEP21AppleIntelFramebufferP20IOHardwareCursorInfo",
+		"__ZN31AppleIntelFramebufferController16hwSetCursorStateEP21AppleIntelFramebufferiibb",
+		"__ZN21AppleIntelFramebuffer14setCursorImageEPv"};
+	static const uint32_t offsets[] {0x558F6,0x55DA8,0x36A9E};
+	static const uint8_t entries[][20] {
+		{0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,0x28,0x49,0x89,0xD4},
+		{0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,0x38,0x45,0x89,0xCE},
+		{0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xEC,0xA8,0x00,0x00,0x00}};
+	// "Is the last image on screen?" reads 0x700AC + pipe instead of 0x700AC + 0x1000 * pipe, so on any
+	// pipe but the first the answer is always no. The 7-byte statistics counter before it makes room.
+	static const uint8_t liveFind[] {0x48,0xFF,0x05,0x32,0x8C,0x08,0x00,0xBE,0xAC,0x00,0x07,0x00,0x03,0xB0,0x40,0x36,0x00,0x00};
+	static const uint8_t liveReplace[] {0x8B,0xB0,0x40,0x36,0x00,0x00,0xC1,0xE6,0x0C,0x81,0xC6,0xAC,0x00,0x07,0x00,0x90,0x90,0x90};
+	static_assert(sizeof(liveFind)==sizeof(liveReplace),"same length");
+	const auto live=address+0x55A7F;
+	if(!display13FBWatermarkHooksReady || adlnOutputWiring.dsi || size<=0x55DBC ||
+		memcmp(reinterpret_cast<void *>(live),liveFind,sizeof(liveFind)))return false;
+	for(unsigned i=0;i<arrsize(symbols);++i) {
+		const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,symbols[i],address,size);patcher.clearError();
+		if(fn!=address+offsets[i] || memcmp(reinterpret_cast<void *>(fn),entries[i],sizeof(entries[i])))return false;
+	}
+	KernelPatcher::RouteRequest routes[] {
+		{symbols[0],wrapDisplay13CursorImage,orgDisplay13CursorImage},
+		{symbols[1],wrapDisplay13CursorState,orgDisplay13CursorState},
+		{symbols[2],wrapDisplay13SetCursorImage,orgDisplay13SetCursorImage}};
+	bool ready=patcher.routeMultiple(index,routes,arrsize(routes),address,size);patcher.clearError();
+	if(ready) {
+		patcher.routeBlock(live,liveReplace,sizeof(liveReplace));
+		ready=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(reinterpret_cast<void *>(live),liveReplace,sizeof(liveReplace));
+		patcher.clearError();
+	}
+	return ready;
 }
 
 bool XE::enableDisplay13EngineLocked(void *power) {
@@ -13734,6 +13951,7 @@ void XE::finishDisplay13TCShutdown(void *controller) {
 }
 
 uint32_t XE::wrapDisplay13Shutdown(void *controller,void *fb) {
+ display13HotplugStop();
  const auto result=FunctionCast(wrapDisplay13Shutdown,callbackXE->orgDisplay13Shutdown)(controller,fb);
  // hwShutdown is called by the donor only for system power-off/restart.
  // A disconnected sink's hotplug path already does this; a connected sink
@@ -15297,6 +15515,7 @@ uint32_t XE::wrapDisplay13PanelPower(void *controller,uint32_t state) {
  auto s=callbackXE;auto &c=display13FBPower;
  if(!s->adlnOutputWiring.panel)return FunctionCast(wrapDisplay13PanelPower,s->orgDisplay13PanelPower)(controller,state);
  if(!c.panelLock || !c.lock || !display13PanelCapture(controller))return kIOReturnNotReady;
+ if(state!=2)display13SmoothFinish(controller);
  IOLockLock(c.panelLock);
  // Disable AUX brightness while the panel still answers AUX, before PPS off.
  // Repeated off after a successful power-down needs no sink transaction.
@@ -15589,84 +15808,126 @@ uint32_t XE::wrapADLSLightUpEDP(void *controller,void *fb,void *path,const void 
  if(s->display13FramebufferRequested && !display13PanelHealthy())return kIOReturnNotReady;
  return result;
 }
+// Raw level of the panel: PWM duty register value, or 0..65535 on an AUX panel. The native
+// controller field keeps the requested brightness, never a value from the middle of a ramp.
+bool XE::display13BacklightTarget(void *controller,uint32_t brightness,uint32_t &raw) {
+ if(brightness>65535 || !display13PanelCapture(controller))return false;
+ auto &c=display13FBPower;IOLockLock(c.lock);
+ bool ok=display13PanelTarget(controller);
+ if(ok) {
+  if(c.panel.aux)raw=brightness;
+  else ok=c.panel.pwm.duty(brightness,raw);
+ }
+ if(ok)*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(controller)+0xE58)=brightness;
+ IOLockUnlock(c.lock);return ok;
+}
+bool XE::display13BacklightLevel(void *controller,uint32_t &raw) {
+ auto &c=display13FBPower;if(!c.lock)return false;IOLockLock(c.lock);Display13FBPanelIO io{c.map};bool ok=false;
+ // An AUX panel has no level register here. Its last written level is known only after a write.
+ if(!c.panel.aux && c.panel.pwm.valid() && display13PanelTarget(controller) && display13PanelPowerReference(true)) {
+  raw=io.read(0xC8258);ok=raw!=UINT32_MAX && raw<=c.panel.pwm.period;
+  ok=display13PanelPowerReference(false) && ok;
+ }
+ IOLockUnlock(c.lock);return ok;
+}
+bool XE::display13BacklightWrite(void *controller,uint32_t raw) {
+ auto &c=display13FBPower;if(!c.lock || !c.panelLock)return false;
+ if(c.panel.aux) {
+  IOLockLock(c.panelLock);const bool ok=display13PanelAUX(controller,raw>65535?65535:raw,0);IOLockUnlock(c.panelLock);return ok;
+ }
+ IOLockLock(c.lock);Display13FBPanelIO io{c.map};bool ok=false;
+ if(c.panel.pwm.valid() && display13PanelTarget(controller) && display13PanelPowerReference(true)) {
+  if(raw>c.panel.pwm.period)raw=c.panel.pwm.period;
+  io.write(0xC8258,raw);ok=io.read(0xC8258)==raw;
+  ok=display13PanelPowerReference(false) && ok;
+ }
+ IOLockUnlock(c.lock);return ok;
+}
+
+// Backlight smoother with WhateverGreen's behavior and properties: -wex-bls or
+// enable-backlight-smoother, backlight-smoother-steps/-interval/-threshold/-lowerbound/-upperbound.
+// Threshold and bounds are register values, as in WhateverGreen.
+namespace {
+struct SmootherContext {
+ BacklightSmoother::Config config;
+ BacklightSmoother::Ramp ramp;      // owned by `work`
+ IOLock *lock {},*work {};          // request fields; one worker step at a time
+ thread_call_t call {};
+ void *controller {};
+ uint32_t requested {},last {},failures {};
+ bool fresh {},running {},known {};
+};
+SmootherContext *smoother;
+constexpr uint32_t SmootherRetries=10;
+
+void smootherSchedule(SmootherContext &b) {
+ uint64_t deadline;clock_interval_to_deadline(b.config.interval,kMillisecondScale,&deadline);
+ thread_call_enter_delayed(b.call,deadline);
+}
+}
+void XE::display13SmootherStep(void *,void *) {
+ auto &b=*smoother;
+ IOLockLock(b.work);
+ IOLockLock(b.lock);
+ auto controller=b.controller;const auto requested=b.requested;const bool fresh=b.fresh;b.fresh=false;
+ IOLockUnlock(b.lock);
+ if(fresh) {
+  b.failures=0;uint32_t level=0;
+  if(display13BacklightLevel(controller,level))b.ramp.begin(b.config,level,requested);
+  else if(b.known && b.last!=requested)b.ramp.begin(b.config,b.last,requested);
+  else b.ramp.direct(b.config,requested);
+ }
+ if(b.ramp.active) {
+  const auto value=b.ramp.next();
+  if(display13BacklightWrite(controller,value)) {b.last=value;b.known=true;}
+  // Losing one step does no harm. The target itself must arrive.
+  else if(!b.ramp.active && ++b.failures<=SmootherRetries)b.ramp.active=true;
+ }
+ IOLockLock(b.lock);
+ if(b.fresh || b.ramp.active)smootherSchedule(b);
+ else b.running=false;
+ IOLockUnlock(b.lock);
+ IOLockUnlock(b.work);
+}
+// Panel power is about to go off: finish now, so that nothing is written to a dark panel later.
+void XE::display13SmoothFinish(void *controller) {
+ if(!smoother)return;
+ auto &b=*smoother;
+ IOLockLock(b.work);
+ IOLockLock(b.lock);
+ const bool open=controller==b.controller && (b.fresh || b.ramp.active);const auto requested=b.requested;
+ b.fresh=false;b.ramp.active=false;
+ IOLockUnlock(b.lock);
+ if(open)display13BacklightWrite(controller,b.config.clamp(requested));
+ b.known=false;
+ IOLockUnlock(b.work);
+}
+void XE::display13SmootherInit(IORegistryEntry *gpu) {
+ if(smoother || (!checkKernelArgument("-wex-bls") && !(gpu && gpu->getProperty("enable-backlight-smoother"))))return;
+ static SmootherContext context;auto &c=context.config;
+ if(gpu) {
+  WIOKit::getOSDataValue(gpu,"backlight-smoother-steps",c.steps);
+  WIOKit::getOSDataValue(gpu,"backlight-smoother-interval",c.interval);
+  WIOKit::getOSDataValue(gpu,"backlight-smoother-threshold",c.threshold);
+  WIOKit::getOSDataValue(gpu,"backlight-smoother-lowerbound",c.lower);
+  WIOKit::getOSDataValue(gpu,"backlight-smoother-upperbound",c.upper);
+ }
+ c.sanitize();
+ context.lock=IOLockAlloc();context.work=IOLockAlloc();context.call=thread_call_allocate(display13SmootherStep,nullptr);
+ if(context.lock && context.work && context.call)smoother=&context;
+ else SYSLOG("igfx","backlight smoother: out of resources, disabled");
+}
+uint32_t XE::display13SmoothBrightness(void *controller,uint32_t brightness) {
+ if(!smoother)return display13PanelBrightness(controller,brightness);
+ uint32_t raw;if(!display13BacklightTarget(controller,brightness,raw))return kIOReturnNotReady;
+ auto &b=*smoother;IOLockLock(b.lock);
+ b.controller=controller;b.requested=raw;b.fresh=true;
+ if(!b.running) {b.running=true;thread_call_enter(b.call);}
+ IOLockUnlock(b.lock);return 0;
+}
 uint32_t XE::wrapADLSPanelBacklight(void *controller,uint32_t brightness) {
  auto s=callbackXE;
- if(s->display13FramebufferRequested && s->adlnOutputWiring.panel) {
-  // Optional backlight smoother, like WhateverGreen's. Enabled by the -wex-bls boot argument or the
-  // enable-backlight-smoother IGPU property. Tunables (4-byte Data, same names as WhateverGreen; threshold and bounds
-  // are on the 0..65535 brightness scale): backlight-smoother-steps (35), -interval (7 ms), -threshold (0),
-  // -lowerbound (0), -upperbound (65535). The call never blocks: a thread call moves the panel toward the latest
-  // target in strides of ceil(distance/steps).
-  struct Cfg {volatile UInt32 state;bool on;uint32_t steps,interval,threshold,lower,upper;};
-  static Cfg c;
-  if(c.state!=2) {
-    if(OSCompareAndSwap(0,1,&c.state)) {
-      uint32_t v=0;IORegistryEntry *dev=s->igpu;
-      c.on=checkKernelArgument("-wex-bls");
-      c.steps=35;c.interval=7;c.threshold=0;c.lower=0;c.upper=65535;
-      if(dev) {
-        if(!c.on && WIOKit::getOSDataValue(dev,"enable-backlight-smoother",v))c.on=v!=0;
-        if(WIOKit::getOSDataValue(dev,"backlight-smoother-steps",v) && v>=1 && v<=200)c.steps=v;
-        if(WIOKit::getOSDataValue(dev,"backlight-smoother-interval",v) && v>=1 && v<=50)c.interval=v;
-        if(WIOKit::getOSDataValue(dev,"backlight-smoother-threshold",v))c.threshold=v;
-        if(WIOKit::getOSDataValue(dev,"backlight-smoother-lowerbound",v))c.lower=v>65535?65535:v;
-        if(WIOKit::getOSDataValue(dev,"backlight-smoother-upperbound",v))c.upper=v>65535?65535:v;
-        if(c.lower>c.upper){c.lower=0;c.upper=65535;}
-      }
-      c.state=2;
-    } else while(c.state!=2)IOSleep(1);
-  }
-  if(!c.on || brightness>65535)return display13PanelBrightness(controller,brightness);
-  struct Bls {volatile UInt32 state;IOLock *lock;thread_call_t call;void *controller;uint32_t cur,to,stride,fails,okSteps,badSteps;bool active,have;};
-  static Bls b;
-  if(b.state!=2) {
-    if(OSCompareAndSwap(0,1,&b.state)) {
-      b.lock=IOLockAlloc();
-      if(b.lock)b.call=thread_call_allocate([](thread_call_param_t,thread_call_param_t) {
-        IOLockLock(b.lock);
-        if(!b.active){IOLockUnlock(b.lock);return;}
-        const uint32_t from=b.cur;
-        const uint32_t v=b.to>from?(b.to-from>b.stride?from+b.stride:b.to):(from-b.to>b.stride?from-b.stride:b.to);
-        void *ctl=b.controller;
-        IOLockUnlock(b.lock);
-        const bool ok=v==from || XE::display13PanelBrightness(ctl,v)==0;
-        IOLockLock(b.lock);
-        if(ok)b.cur=v;
-        if(ok){b.fails=0;b.okSteps++;}else{b.fails++;b.badSteps++;}
-        if(b.cur==b.to || b.fails>=50)b.active=false;
-        else {uint64_t dl;clock_interval_to_deadline(c.interval,1000000,&dl);thread_call_enter_delayed(b.call,dl);}
-        const bool report=!b.active || !ok;const uint64_t stat=(uint64_t(b.okSteps)<<32)|b.badSteps;const uint32_t shown=b.cur;
-        IOLockUnlock(b.lock);
-        if(report){IORegistryEntry::getRegistryRoot()->setProperty("WEXBLSSteps",stat,64);IORegistryEntry::getRegistryRoot()->setProperty("WEXBLSCurrent",uint64_t(shown),32);}
-      },nullptr);
-      b.state=(b.lock && b.call)?2:3;
-    } else while(b.state==1)IOSleep(1);
-  }
-  if(b.state!=2)return display13PanelBrightness(controller,brightness);
-  const uint32_t target=brightness<c.lower?c.lower:(brightness>c.upper?c.upper:brightness);
-  IOLockLock(b.lock);
-  b.controller=controller;
-  if(!b.have) {
-    IOLockUnlock(b.lock);
-    const auto r=display13PanelBrightness(controller,target);
-    IORegistryEntry::getRegistryRoot()->setProperty("WEXBLSFirst",uint64_t(r)|(uint64_t(target)<<32),64);
-    if(r==0){IOLockLock(b.lock);b.cur=target;b.to=target;b.have=true;IOLockUnlock(b.lock);}
-    return r;
-  }
-  if(b.active && target==b.to){IOLockUnlock(b.lock);return 0;}
-  if(!b.active && target==b.cur) {
-    // Same value again: the panel may have been reset since the last write, so write it through.
-    IOLockUnlock(b.lock);
-    return display13PanelBrightness(controller,target);
-  }
-  const uint32_t d=target>b.cur?target-b.cur:b.cur-target;
-  uint32_t stride=(c.threshold && d<c.threshold)?d:(d+c.steps-1)/c.steps;
-  if(stride<1)stride=1;
-  b.to=target;b.stride=stride;
-  if(!b.active){b.active=true;b.fails=0;uint64_t dl;clock_interval_to_deadline(c.interval,1000000,&dl);thread_call_enter_delayed(b.call,dl);}
-  IOLockUnlock(b.lock);
-  return 0;
-}
+ if(s->display13FramebufferRequested && s->adlnOutputWiring.panel)return display13SmoothBrightness(controller,brightness);
  if(!s->adlsDisplaySelected || !s->adlsWiring.panel)
   return FunctionCast(wrapADLSPanelBacklight,s->orgADLSPanelBacklight)(controller,brightness);
  void *access,*power;uint32_t duty;

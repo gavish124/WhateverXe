@@ -113,6 +113,7 @@ struct XeHost {
  IOPCIDevice *backlightGPU=nullptr;
  struct vc_info{};vc_info consoleVinfo;bool gotConsoleVinfo=false;
  struct XE {
+  static void display13SmootherInit(IOPCIDevice *) {}
  void init(){}
  void captureFirmware(IOPCIDevice*,const XELP::Profile&){events.push_back(10);}
  bool defer=false;bool isIntelDonor(size_t i)const{return defer && (i==1 || i==2);}

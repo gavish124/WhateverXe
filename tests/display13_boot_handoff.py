@@ -36,6 +36,7 @@ base=r'''
 #include <cassert>
 #include "kern_display13_handoff.hpp"
 #include "kern_display13_tc_mode.hpp"
+#include "kern_display13_panel_training.hpp"
 #define OSSafeReleaseNULL(p) do{if(p)(p)->release();(p)=nullptr;}while(0)
 #include "kern_display13_panel.hpp"
 #include "kern_dsi_panel.hpp"
@@ -48,7 +49,8 @@ struct IORecursiveLock { unsigned depth {}; };
 void IORecursiveLockLock(IORecursiveLock *lock) { ++lock->depth; }
 void IORecursiveLockUnlock(IORecursiveLock *lock) { assert(lock->depth); --lock->depth; }
 void *current_thread() { static int thread; return &thread; }
-void IODelay(unsigned us) { assert(us==8); }
+void IODelay(unsigned us) { assert(us==8 || us==10); }
+void IOSleep(unsigned) {}
 void endTGLBootMode(void *) {} // no boot capture in this fixture
 '''+base
 base=base.replace('return regs.at(reg);','return regs[reg];')
@@ -87,6 +89,7 @@ base=base.replace('struct XE {','''struct XE {
  static uint32_t wrapDisplay13WriteAUX(void*,uint32_t,void*,uint32_t);
  static bool display13BootPanelDSCOff(void*,unsigned);
  static uint32_t wrapDisplay13PortTraining(void*,void*);
+ static bool display13StopPanelTraining(void*);
  uintptr_t display13DPImage=0,framebufferClockImage=0,tglPortByDDI=0;
  uintptr_t orgDisplay13TCEnableClocks=0,orgDisplay13TCDisableClocks=0;
  bool adlsDisplaySelected=false,dsiStopAttempted=false,dsiIRQParked=false,dsiResourcesReady=false;
@@ -112,7 +115,7 @@ base=base.replace('struct XE {','''struct XE {
  bool adoptDSIBootPath(IOService*,OSObject*){assert(false);return false;}
 ''')
 base=base.replace('// BINDING',fn('static TGLFBBinding::Readout adlnInspectPathBinding('))
-methods='\n'.join(fn(x) for x in ['uint8_t *XE::display13SSTPort(', 'bool XE::display13HDMIPort(', 'bool XE::display13MainLinkAUX(', 'uint32_t XE::wrapDisplay13EnablePort(', 'uint32_t XE::wrapDisplay13DisablePort(', 'uint32_t XE::wrapDisplay13SignalLevels(', 'uint32_t XE::wrapDisplay13TrainingPattern(', 'static void abandonAltBoot(', 'void XE::wrapAlderLakeNSetupWorkLoop(', 'uint32_t XE::wrapBootModeCompare(', 'bool XE::prepareDisplay13RGBMode(', 'uint32_t XE::selectBootMode(', 'void *XE::wrapBootResourceInit(', 'bool XE::display13BootPanelDSCOff(', 'uint32_t XE::wrapDisplay13PortTraining('])
+methods='\n'.join(fn(x) for x in ['uint8_t *XE::display13SSTPort(', 'bool XE::display13HDMIPort(', 'bool XE::display13MainLinkAUX(', 'uint32_t XE::wrapDisplay13EnablePort(', 'uint32_t XE::wrapDisplay13DisablePort(', 'uint32_t XE::wrapDisplay13SignalLevels(', 'uint32_t XE::wrapDisplay13TrainingPattern(', 'static void abandonAltBoot(', 'void XE::wrapAlderLakeNSetupWorkLoop(', 'uint32_t XE::wrapBootModeCompare(', 'bool XE::prepareDisplay13RGBMode(', 'uint32_t XE::selectBootMode(', 'void *XE::wrapBootResourceInit(', 'bool XE::display13BootPanelDSCOff(', 'bool XE::display13StopPanelTraining(', 'uint32_t XE::wrapDisplay13PortTraining('])
 # Invoke the registered mutating caller on the Display12 side of the same producer.
 methods += '\n#define __builtin_return_address(n) uintptr_t(1)\n' + fn('bool XE::wrapTGLRetainedMode(')
 methods += '\n#undef __builtin_return_address\n' + fn('bool XE::prepareDisplay12RGBMode(')

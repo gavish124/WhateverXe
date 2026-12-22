@@ -265,6 +265,54 @@ inline DirectCursorSurface directCursorSurface(uint32_t base,unsigned pipe,unsig
     return r;
 }
 struct TriggerPacket { uint32_t reg,value,dirty; };
+// A cursor size change queues "write CURBASE again" with the address read at that moment, to arm the
+// new watermarks. The donor then writes CURCNTR and the CURBASE of the new image directly and flushes
+// the queue last. The stale packet would put the previous image back, read with the new size.
+// Re-arm the address that is programmed now. Only this pipe's two cursor buffers are accepted.
+inline unsigned rearmCursor(TriggerPacket *packets,uint32_t count,unsigned pipeIndex,
+                            const DirectCursorSurface &native,uint32_t first,uint32_t second,uint32_t programmed) {
+    if(!native.valid || pipeIndex>=3 || count>64 || !packets || (programmed!=first && programmed!=second))return 0;
+    unsigned changed=0;
+    for(unsigned i=0;i<count;++i) {
+        auto &p=packets[i];
+        if(p.reg==0x70084+pipeIndex*0x1000 && p.value!=programmed && (p.value==first || p.value==second)) {
+            p.value=programmed;++changed;
+        }
+    }
+    return changed;
+}
+// macOS changes the pointer in two calls: the image (which arms it at the previous position), then the
+// position for the new hot spot. The WM proof waits for a frame. Inside the first call that wait keeps
+// the new image at the old position on screen, so hold a cursor-only proof until the position is written.
+struct CursorHold {
+    static constexpr uint64_t Active=UINT64_MAX,GraceNs=2000000;
+    uint64_t untilNs {};
+    bool active() const {return untilNs==Active;}
+    // Without a following position call (hidden pointer) the next flip proves it after the grace time.
+    bool defers(uint32_t pending,uint64_t nowNs) const {return pending==2 && nowNs<untilNs;}
+};
+// The hardware pointer ends at 256x256. When macOS sets a bigger one, the donor refuses it and
+// IOFramebuffer changes to a software pointer without hiding the hardware pointer (extSetNewCursor),
+// so the last image that fitted stays on screen. Hide it, and show it again with the next image that fits.
+struct CursorRefusal {
+    bool refused {},wanted {};
+    void refuse(bool shown) {if(!refused){refused=true;wanted=shown;}}
+    bool visible(bool requested) {if(refused){wanted=requested;return false;}return requested;}
+    bool accept() {const bool show=refused && wanted;refused=wanted=false;return show;}
+};
+// The donor has two image buffers. When a new image arrives before the last one is on screen, it draws
+// into the queued buffer again, and a frame that starts meanwhile shows a half-drawn pointer. This is
+// common while the pointer grows. True when the queued image is on screen or no pointer is shown.
+inline bool cursorSettled(uint32_t control,uint32_t programmed,uint32_t live) {
+    return control==UINT32_MAX || !(control&0x27) || programmed==live;
+}
+// Microseconds to wait so that a pointer update of marginUs does not cross the start of vertical blank.
+// Zero in vertical blank, with enough lines left, or without a proven mode.
+inline uint32_t vblankEvadeUs(uint32_t line,uint32_t height,uint32_t htotal,uint64_t pixelHz,uint32_t marginUs) {
+    if(!height || height>8192 || !htotal || htotal>16384 || pixelHz<1000000 || line>=height || marginUs>1000)return 0;
+    const auto left=ceilDiv(uint64_t(height-line)*htotal*1000000,pixelHz);
+    return left<marginUs ? static_cast<uint32_t>(left+ceilDiv(uint64_t(2)*htotal*1000000,pixelHz)) : 0;
+}
 struct TriggerSurfaces {
     bool valid {};
     uint32_t primary {},cursor {},changed {};
@@ -286,12 +334,14 @@ inline TriggerSurfaces triggerSurfaces(const TriggerPacket *packets,uint32_t cou
 // These linear RGB/cursor WM and PIPE_WM_LINETIME equations do not consume
 // CDCLK. An unchanged hardware-verified plan is valid at another clock when
 // every consumer still fits its bandwidth. A clock request alone is no proof.
+// nativeHz is twice CDCLK. Pipes and 32bpp RGB planes of display version 10 and later
+// process two pixels per CDCLK (Linux i915 intel_pixel_rate_to_cdclk, glk_plane_min_cdclk).
 inline bool clockFits(const Snapshot &s,uint64_t nativeHz) {
     return s.primary && s.primary->status==Status::Complete && nativeHz &&
-        s.primary->pixelHz && s.primary->pixelHz<=nativeHz/2 && s.pipePixelHz &&
-        s.pipePixelHz<=nativeHz/2 && s.pipeLineTime==pipeLineTime(s.primary->htotal,s.pipePixelHz) &&
+        s.primary->pixelHz && s.primary->pixelHz<=nativeHz && s.pipePixelHz &&
+        s.pipePixelHz<=nativeHz && s.pipeLineTime==pipeLineTime(s.primary->htotal,s.pipePixelHz) &&
         (!s.cursorActive || (s.cursor && s.cursor->status==Status::Complete &&
-            s.cursor->pixelHz && s.cursor->pixelHz<=nativeHz/2));
+            s.cursor->pixelHz && s.cursor->pixelHz<=nativeHz));
 }
 enum class LatchCheck : uint32_t {None,Controls,OtherPlane,DSB,Clock,Registers,Live,Frame,AwaitingScanout,AwaitingFlip};
 struct Latch {
