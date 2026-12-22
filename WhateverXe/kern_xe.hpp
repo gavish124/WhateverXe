@@ -47,6 +47,7 @@ class IOInterruptEventSource;
 namespace Display13Clock { struct Readout; }
 namespace Display13WM { struct Latch; }
 namespace XELP { namespace DSI { struct Profile; } }
+namespace EDPTrainingRate { struct WriteOutcome; }
 
 class XE {
 public:
@@ -95,6 +96,10 @@ private:
     static bool rejectADLPStart(IOService *,IOService *);
  XELP::DisplayContract::Mask display12Available() const;
  XELP::DisplayContract::Mask display13Available() const;
+ bool display13PortReady(unsigned ddi,bool boot=false) const;
+ bool display13HPDAllowed(void *controller,unsigned ddi) const;
+ static void wrapDisplay13Hotplug(void *controller,unsigned ddi,unsigned mode);
+ static void wrapDisplay13ShortPulse(void *controller,unsigned ddi,unsigned mode);
 	// Do not inline either helper into the small kext-load dispatcher.
 	__attribute__((noinline)) bool processAlderLakeNLoadOnly(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 	__attribute__((noinline)) bool processAlderLakeNRejectedAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
@@ -107,6 +112,9 @@ private:
 	__attribute__((noinline)) bool processAlderLakeNTaskBoundary(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 	__attribute__((noinline)) bool processDisplay13Framebuffer(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 	__attribute__((noinline)) bool processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+    struct TGLAcceleratorPreparation;
+    __attribute__((noinline)) void prepareTGLAccelerator(KernelPatcher &, size_t, mach_vm_address_t, size_t, TGLAcceleratorPreparation &);
+    __attribute__((noinline)) bool finishTGLAccelerator(KernelPatcher &, size_t, mach_vm_address_t, size_t, const TGLAcceleratorPreparation &);
 	__attribute__((noinline)) bool processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 	// Separate from generation-selected SKL/ICL patch modules.
 	bool tglRequested {false};
@@ -118,6 +126,7 @@ private:
     bool display12SmallGTDetected {},display12SmallGTReady {};
     bool tglGT2Detected {},tglGT2Ready {};
     XELP::GTResources tglGT2Resources;
+    bool mobilePrimaryVCS2 {};
     bool adlsDisplaySelected {},adlsDisplayHooksReady {};
     bool adlsPortInitReady {},tglHPDHookReady {};
     bool adlsPLLTableReady {},adlsClockReady {},adlsPowerReady {},adlsPanelPWMReady {};
@@ -131,6 +140,21 @@ private:
     mach_vm_address_t orgADLSPowerPG {};
     static uint8_t *adlsPowerTarget(void *power);
     static void wrapADLSPowerPG(void *power,bool enable,uint32_t requested);
+    __attribute__((noinline)) void routeTGLDisplayRetention(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size);
+    struct TGLDisplayRetention {
+        void *controller {};
+        uint64_t nativeHz {};
+        uint32_t pll {}, control {}, reference {}, requestedSlices {};
+    } tglDisplayRetention;
+    mach_vm_address_t orgTGLEnableHWDC6 {}, orgTGLDisableHWDC6 {};
+    IOLock *tglDC6Lock {};
+    bool tglDC6Ready {};
+    mach_vm_address_t tglDisplayVoltageLevel {}, tglCDClockTable {};
+    static void wrapTGLEnableHWDC6(void *controller);
+    static void wrapTGLDisableHWDC6(void *controller);
+    void *tglDisplayRetentionAccess(void *controller);
+    void saveTGLDisplayPower(void *controller);
+    void restoreTGLDisplayPower(void *controller);
     mach_vm_address_t orgComboEnableClocks {};
     static bool adlsClockTarget(void *controller,void *port,void *otherPort);
     mach_vm_address_t framebufferClockImage {};
@@ -208,9 +232,11 @@ private:
  bool display13FBSSTHooksReady {};
  bool display13FBAUXHooksReady {};
  mach_vm_address_t display13AUXControllerSlot {};
+ mach_vm_address_t display13CurrentRateCallers[2] {};
  mach_vm_address_t orgDisplay13ReadAUX {},orgDisplay13WriteAUX {},orgDisplay13I2CAUX {},orgDisplay13RunAUX {};
  bool processDisplay13FramebufferAUX(KernelPatcher &,size_t,mach_vm_address_t,size_t);
  static bool display13AUXReady(void *port,bool command,bool retained=false);
+ static uint32_t readDisplay13AUX(void *port,uint32_t address,void *data,uint32_t length);
  static uint32_t wrapDisplay13ReadAUX(void *port,uint32_t address,void *data,uint32_t length);
  static uint32_t wrapDisplay13WriteAUX(void *port,uint32_t address,void *data,uint32_t length);
  static uint32_t wrapDisplay13I2CAUX(void *port,uint32_t command,uint32_t *packet,uint32_t length,uint8_t flag);
@@ -218,6 +244,7 @@ private:
  mach_vm_address_t orgDisplay13TrainingPattern {},orgDisplay13SignalLevels {};
  mach_vm_address_t orgDisplay13EnablePort {},orgDisplay13DisablePort {};
  static bool display13MainLinkAUX(void *port,bool acquire,bool stopping=false);
+ static bool display13BootPanelDSCOff(void *port,unsigned ddi);
  static uint32_t wrapDisplay13EnablePort(void *port);
  static uint32_t wrapDisplay13DisablePort(void *port);
  bool processDisplay13FramebufferSST(KernelPatcher &,size_t,mach_vm_address_t,size_t);
@@ -239,11 +266,25 @@ private:
  static uint32_t wrapDisplay13TrainingPattern(void *path,uint32_t pattern);
  static uint32_t wrapDisplay13SignalLevels(void *port,uint32_t swing,uint32_t emphasis,void *overrideConfig);
 	mach_vm_address_t xelpProviderProbe {},xelpProviderConfigureProbe {};
- bool display13DPAltProbeReady {},display13DPProbeReady {},display13TCProbeReady {},display13TCDPProbeReady {},display13FBDPHooksReady {};
+ bool display13DPAltProbeReady {},display13DPProbeReady {},display13TCProbeReady {},display13TCDPProbeReady {};
  bool adlpDisplaySelected {};
  bool adlpRenderRequested {};
  Display13OutputWiring display13BoardWiring(IOService *);
+ unsigned display13PreparedDDI {UINT32_MAX};
  bool prepareDisplay13BootScanout(IOPCIDevice *);
+ mach_vm_address_t orgBootModeCompare {}, bootModeCaller {}, orgBootResourceInit {};
+ unsigned display13AltDDI {UINT32_MAX};
+ bool display13AltBootReady {};
+ mach_vm_address_t orgAltSetupBoot {},orgAltSetDisplay {},orgAltLogicalBuffer {};
+ bool processDisplay13AltBoot(KernelPatcher &,size_t,mach_vm_address_t,size_t);
+ static uint32_t wrapAltSetupBoot(void *);
+ static uint32_t wrapAltSetDisplay(void *,int,int);
+ static uint32_t wrapAltLogicalBuffer(void *);
+ static bool altModeRejected(void *,bool allowStop=false);
+ static uint32_t wrapBootModeCompare(void *,void *,void *,void *,const void *,void *);
+ static bool prepareDisplay13RGBMode(void *,void *,void *,uint32_t *,const void *,bool retained);
+ static uint32_t selectBootMode(void *,void *,void *,void *,const void *,void *);
+ static void *wrapBootResourceInit(void *,uint32_t,void *);
     bool xelpBindProbe(void *controller);
 	bool display13FBTopologyHooksReady {false};
     bool display13DSIModeHooksReady {};
@@ -343,11 +384,13 @@ private:
     static uint32_t wrapDSIValidateDetailed(IOService *,void *,uint64_t);
     static bool wrapDSIValidateSource(IOService *,void *);
     static bool wrapDSIScalerSupport(void *,uint32_t,uint32_t,uint32_t,uint32_t,uint64_t,uint32_t,bool);
+    Display13BootSelection display13Selection;
 	Display13OutputWiring adlnOutputWiring;
  mach_vm_address_t adlnComboPLLFractionCaller {};
 	uint64_t adlnPlatform[0x1C0/8] {};
 	IOService *adlnTopologyController {};
 	mach_vm_address_t orgAlderLakeNGetOSInformation {},orgAlderLakeNPortState {};
+ mach_vm_address_t orgDisplay13Hotplug {},orgDisplay13ShortPulse {};
 	bool display13FBMemoryHooksReady {false};
 	bool display13FBGTTHooksReady {false};
 	mach_vm_address_t orgDisplay13FBMemoryInit {};
@@ -379,7 +422,7 @@ private:
 	mach_vm_address_t adlnScanoutDisableFB {};
 	mach_vm_address_t orgAlderLakeNSetupWorkLoop {};
 	__attribute__((noinline)) bool processDisplay13FramebufferOutput(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size);
-    bool display13FBTCHooksReady {};
+    bool display13FBTCHooksReady {},display13SharedModePatchFaulted {};
     mach_vm_address_t orgDisplay13TCMode {},display13TCBaseMode {},orgDisplay13TCEnableClocks {},orgDisplay13TCDisableClocks {};
     mach_vm_address_t orgDisplay13TCLightUp {},orgDisplay13TCSetMode {},display13TCNotify {};
     mach_vm_address_t display13TCFullClocks {},display13TCPlane {},display13TCScaler {},display13TCPipe {},display13TCPackets {};
@@ -404,6 +447,13 @@ private:
     mach_vm_address_t orgDisplay13GMBus {},orgDisplay13GMBusRead {},orgDisplay13GMBusWrite {},adlnGMBusFunction {};
     mach_vm_address_t orgDisplay13FBEnable {},orgAlderLakeNConnectionAttr {},orgAlderLakeNPortDDC {},orgDisplay13FBDDC {};
     static uint32_t wrapDisplay13FBEnable(IOService *fb);
+    mach_vm_address_t orgDisplay13LidProbe {};
+    void *display13OpeningThread {};
+    static uint32_t wrapDisplay13LidProbe(IOService *fb);
+    static void *display13OptionalPanelFB(unsigned &ddi);
+    bool processDisplay13PanelPaths(KernelPatcher &,size_t,mach_vm_address_t,size_t);
+    static bool display13CanReusePipeA();
+    static uint32_t display13HasSinglePath();
     bool processFramebufferAGDC(KernelPatcher &,size_t,mach_vm_address_t,size_t);
     bool processDisplay13TrialAGDC(KernelPatcher &,size_t,mach_vm_address_t,size_t);
     static uint32_t wrapDisplay13TrialCommit(void *,void *,void *);
@@ -483,7 +533,16 @@ private:
 	static uint64_t wrapAlderLakeNClockCalculate(IOService *controller,uint64_t minimumHz);
 	mach_vm_address_t adlnHasExternalDisplay {};
 	static bool wrapAlderLakeNScanoutAllocate(IOService *framebuffer);
-	static void wrapAlderLakeNScanoutSetup(IOService *framebuffer);
+	__attribute__((noinline)) bool processDisplay13Scanout(KernelPatcher &,size_t,mach_vm_address_t,size_t,
+		KernelPatcher::RouteRequest (&)[3]);
+	mach_vm_address_t adlnReturnSlot {};
+	struct ScanoutExchange;
+	struct ScanoutResult {uint32_t status; IOService *controller;};
+	static ScanoutResult wrapAlderLakeNScanoutSetup(IOService *framebuffer);
+	static bool adlnReplaceScanout(IOService *,ScanoutExchange *);
+	static bool adlnAllocateScanout(IOService *,ScanoutExchange *);
+	static void adlnDiscardScanout(IOService *,const ScanoutExchange &);
+	static bool adlnFreeScanout(IOService *);
 	static void wrapAlderLakeNScanoutFree(IOService *framebuffer);
 	static bool adlnFreeStoppedPipe(IOService *framebuffer);
 	static void wrapAlderLakeNFreePath(IOService *framebuffer,OSObject *path);
@@ -521,6 +580,9 @@ private:
 	mach_vm_address_t orgTGLScanoutAllocate {}, orgTGLScanoutSetup {}, orgTGLPlaneUpdate {}, orgTGLAperture {};
 	mach_vm_address_t orgTGLPlaneSetup {}, orgTGLColorMode {}, orgTGLPixelInfo {};
 	mach_vm_address_t orgTGLModeTiming {};
+	mach_vm_address_t orgTGLRetainedMode {}, tglRetainedModeCaller {};
+	static bool keepTGLBootLink(void *controller, void *fb, void *path, void *params, const void *timing, void *scaler);
+	static bool wrapTGLRetainedMode(void *, void *, void *, void *, const void *, void *);
 	bool tglPanelDepthReady {false};
  bool display13PanelPWMReady {},display13PanelPowerReady {},display13PanelProbeReady {};
  mach_vm_address_t orgDisplay13PanelPower {};
@@ -530,8 +592,10 @@ private:
  static bool display13PanelPowerReference(bool acquire);
  static bool display13PanelCapture(void *controller);
  static void display13PanelTiming(void *controller,bool apply);
+ static bool display13PanelAUX(void *controller,uint32_t brightness,unsigned action);
  static uint32_t display13PanelBrightness(void *controller,uint32_t brightness);
  static void display13PanelPWMEnable(void *access);
+ static void display13PanelPWMPeriod(void *access);
  static uint32_t wrapDisplay13PanelPower(void *controller,uint32_t state);
  static void resetPanelDepth();
  static void cachePanelDepth(void *port,uint32_t block,const uint8_t *data,uint32_t result);
@@ -543,6 +607,7 @@ private:
  static void tglApplyPanelTiming(void *controller,bool apply);
  static void wrapTGLPanelConfig(void *controller,uint32_t config);
  static uint32_t wrapTGLPanelTiming(void *controller);
+	static bool prepareDisplay12RGBMode(void *controller,void *path,uint32_t *mode,bool retained);
 	static uint32_t tglPanelDepthPort(void *port);
 	static void wrapTGLModeTiming(void *controller,void *fb,void *timing);
 	mach_vm_address_t orgTGLGamma10 {}, orgTGLRegisterWrite {}, orgTGLFastRegisterWrite {};
@@ -629,6 +694,7 @@ private:
 	static TGLTrainingLease *tglTrainingLeaseForDDI(uint32_t ddi);
 	static TGLTrainingLease *tglAdoptingLease(); // caller holds the pool lock
 	static bool tglLeaseFBReserved(void *fb, const TGLTrainingLease *except = nullptr);
+	static void *tglAllocateFreePath(); // caller holds the pool lock
 	static void *wrapTGLAllocatePathAny();
 	static void *wrapTGLAllocatePathFixed(uint32_t pipe);
 	static void wrapTGLControllerStop(void *controller, IOService *provider);
@@ -755,6 +821,22 @@ private:
 	mach_vm_address_t orgTGLPortTraining {}, orgTGLPathLookup {}, orgTGLFreePath {};
 	mach_vm_address_t orgTGLLightUpDP {}, orgTGLDisableDisplay {}, orgTGLEnablePipe {};
 	mach_vm_address_t orgTGLReadAUX {}, orgTGLWriteAUX {}, orgTGLI2CAUX {};
+	mach_vm_address_t orgTGLDPCDInfo {};
+	uintptr_t tglTrainingCapsCallers[3] {}, tglTrainingRateWriters[2] {}, tglTrainingRateEnds[2] {};
+	uintptr_t tglRefreshD0Write {}, tglRefreshD0Read {}, tglRefreshOptionalRead {};
+	uintptr_t tglRefreshDscShort {}, tglRefreshDscLong {}, tglRefreshRateTable {};
+	bool tglTrainingRateReady {};
+	bool processTGLTrainingRate(KernelPatcher &,size_t,mach_vm_address_t,size_t);
+	unsigned tglTrainingPanel(void *port) const;
+	static uint32_t wrapTGLDPCDInfo(void *port);
+	static const uint8_t *stagedTGLTrainingCaps(void *port,uint32_t address,uint32_t length,uintptr_t caller);
+	static bool rejectTGLRefreshWrite(void *port,uint32_t address,const void *data,uint32_t length,uintptr_t caller);
+	static void captureTGLTrainingCaps(void *port,uint32_t address,const void *data,uint32_t length,uintptr_t caller,uint32_t result);
+	static EDPTrainingRate::WriteOutcome writeTGLTrainingRate(void *,void *,unsigned) asm("_wexTGLTrainingRateWrite");
+	static uint32_t programTGLPanelRate(void *port,const uint8_t *bytes);
+	static uint32_t sendTGLAUXWrite(void *port,uint32_t address,void *data,uint32_t length,void *caller);
+	static uint32_t trainTGLPanel(void *port,void *request);
+
 	bool tglBootstrapAUXReady {};
 	static uint32_t wrapTGLPortTraining(void *port, void *request);
 	static void *wrapTGLPathLookup(void *port);
@@ -867,6 +949,13 @@ private:
 	static bool wrapAlderLakeNNativeIRQ(IOService *that);
 	mach_vm_address_t orgTGLFastCopy {}, tglSourceCopy {};
 	mach_vm_address_t orgTGLBlitDeferredInit {};
+	mach_vm_address_t orgTGLSchedulerPush {}, tglPushGetStamps {};
+	__attribute__((noinline)) bool installTGLSchedulerPush(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size);
+	static bool wrapTGLSchedulerPush(void *scheduler,void *context,uint32_t start,uint32_t end,bool first,bool last);
+	mach_vm_address_t orgTGLMTLBlitExecute {}, tglMTLBlitReplay {};
+	static uint32_t wrapTGLMTLBlitExecute(uint32_t token, void *queue, void *resources,
+	    const void *command, void *descriptor, void *heaps, void *accelerator,
+	    void *context, void *event);
 	static void wrapTGLBlitDeferredInit(void *context,void *params,const void *rects);
 	mach_vm_address_t orgTGLSurfaceAux {};
 	static void wrapTGLSurfaceAux(void *resource, void *entry, uint32_t *surface, uint32_t intent);
@@ -877,6 +966,7 @@ private:
 	static void wrapTGLFastCopy(void *context, void *params, const void *rects, void *workarounds);
 	mach_vm_address_t orgTGLHostSubmit {}, orgTGLHostWait {}, orgTGLHostCSB {}, orgTGLHostCSBPanic {}, orgTGLHostCSBIDPanic {};
 	mach_vm_address_t orgTGLHostIRQEnable {}, orgTGLHostIRQClassEnable {}, orgTGLHostIRQClassDisable {};
+	bool installTGLHostObservation(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 	static void wrapTGLHostIRQClassEnable(void *bridge);
 	static void wrapTGLHostIRQClassDisable(void *bridge);
 	static void wrapTGLHostIRQEnable(void *bridge);

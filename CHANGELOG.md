@@ -1,14 +1,100 @@
 # Changelog
 
-## 0.8.1
+## 0.9.0
 
-Update WhateverXe and [WhateverXe Graphics](https://github.com/b00t0x/WhateverXe-Graphics/releases) together.
+Use with WhateverXe Graphics 0.4.6.
 
 ### Added
 
-- Add experimental 10-bit framebuffer support for the supported MIPI DSI panels.
+- Support startup on a USB-C DisplayPort Alt Mode display on compatible Alder Lake and Raptor Lake systems, including laptops with the lid closed.
+- Handle more startup configurations where the firmware mirrors the boot screen to USB-C and another display. These mirrored configurations remain unverified on hardware.
+- Use the panel’s link rate table to set up the internal eDP display on Tiger Lake laptops.
 
 ### Fixed
+
+- Fix internal display detection on some Alder Lake and Raptor Lake laptops when the firmware does not identify the active panel profile.
+- Fix cases where opening the lid after starting on an external display left the internal screen off. Improve display updates with multiple screens connected.
+- With `-wex-tgl-edp-keep` enabled, avoid resetting a working Tiger Lake eDP link at startup when the display mode and color depth already match. Keep the last verified panel capabilities if a later read fails.
+- Retry transient DisplayPort communication errors during link training and check that all lanes are aligned before enabling video.
+- Report failed display buffer allocations to macOS and stop using incomplete buffers during mode changes.
+
+## 0.8.7
+
+Use with WhateverXe Graphics 0.4.6.
+
+### Added
+
+- Add `-wex-no-edp` for Tiger Lake systems without an internal eDP panel, avoiding AUX requests to the absent panel.
+
+### Fixed
+
+- Correct depth readback from heap-backed textures.
+- Fix missing texture-copy results when rendering and copying within the same command buffer.
+- Prevent a work-queue kernel panic while dependent GPU work is still making progress.
+- Fix native low-latency hardware H.264 encoding on the tested Tiger Lake system on Monterey through Tahoe.
+
+Low-latency H.264 session creation on the tested Alder Lake-H system still fails on Big Sur through Tahoe. Big Sur frame drops and GPU hangs during some video workloads remain unresolved.
+
+## 0.8.6
+
+Use with WhateverXe Graphics 0.4.5.
+
+### Added
+
+- On Tiger Lake laptops whose internal eDP display goes dark when macOS takes over from the boot screen, `-wex-tgl-edp-keep` lets you try keeping the firmware display mode. This can retain a lower color depth.
+
+### Fixed
+
+- Fix a timeout when re-establishing the internal eDP link after display sleep.
+- Fix incorrect color-depth signaling when macOS reuses an existing eDP or DisplayPort link.
+- Fix an unnecessary delay during DisplayPort link training on displays that advertise extended receiver capabilities.
+- Fix a hardware video processing stall that could occur if interrupt retry setup failed at startup.
+
+## 0.8.5
+
+Update WhateverXe to 0.8.5 and keep WhateverXe Graphics at 0.4.5.
+
+### Fixed
+
+- Fix an issue in WhateverXe 0.8.4 that prevented Safari from loading a library required for hardware video decoding with WhateverXe Graphics 0.4.5.
+- Fix a startup issue on some laptops where the internal display stayed black or graphics acceleration was unavailable after the firmware handed over the display.
+
+## 0.8.4
+
+Update WhateverXe and [WhateverXe Graphics](https://github.com/b00t0x/WhateverXe-Graphics/releases) together.
+
+### Fixed
+
+- Fix an issue on some laptops where the internal display worked but Metal and hardware video acceleration were unavailable.
+- Fix a framebuffer allocation failure that could leave the display blank at startup when the image ends partway through a memory page, as on some 2880×1800 panels.
+- Fix display startup on supported Alder Lake and Raptor Lake systems where an unused USB-C display port could block the boot display.
+- Fix an eDP handoff failure where the panel could keep display stream compression enabled when switching to an uncompressed link.
+- Prevent a kernel panic when the driver cannot identify a video engine interrupt in time.
+
+## 0.8.3
+
+### Added
+
+- Add experimental VESA AUX brightness control for internal eDP on Alder Lake and Raptor Lake. Hardware validation on internal panels is pending.
+
+### Fixed
+
+- Improve experimental internal eDP support on Alder Lake and Raptor Lake at startup and after display sleep.
+- Fix a GPU recovery failure that could stall a normal restart after a graphics hang.
+
+## 0.8.2
+
+Update WhateverXe and [WhateverXe Graphics](https://github.com/b00t0x/WhateverXe-Graphics/releases) together.
+
+### Fixed
+
+- Fix a regression introduced in 0.8.1 that could leave displays black after macOS starts.
+
+### Added in 0.8.1
+
+- Add experimental 10-bit framebuffer support for the supported MIPI DSI panels.
+
+### Fixes from 0.8.1
 
 - Preserve firmware display output when only one of the two graphics components is installed.
 - Correct missing or duplicate display wake notifications after system sleep.
